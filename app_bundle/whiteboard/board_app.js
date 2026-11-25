@@ -7642,11 +7642,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
 
   // =========================================================
-  // TABLEROS DE EQUIPO (carpeta compartida de Google Drive)
+  // TABLEROS DE EQUIPO (carpeta compartida de Google Drive u OneDrive)
   // =========================================================
   // Solo los tableros creados con «Trabajar en equipo»: el resto sigue siendo solo local. Un tablero de
-  // equipo se guarda en el ordenador como todos y, además, en una carpeta que Google Drive para escritorio
-  // sincroniza con los compañeros (sin cuentas ni servidores propios):
+  // equipo se guarda en el ordenador como todos y, además, en una carpeta que Google Drive para escritorio u
+  // OneDrive sincroniza con los compañeros (sin cuentas ni servidores propios; sirve cualquier carpeta sincronizada):
   //   <carpeta>/equipo.json          qué tablero es (id y nombre)
   //   <carpeta>/miembros/<id>.json   el tablero según cada persona; cada una escribe SOLO el suyo, así dos
   //                                  ordenadores nunca escriben el mismo archivo
@@ -7721,6 +7721,39 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch (e) {
       return null;
     }
+  }
+
+  // Carpeta de OneDrive, si está instalado (Windows la guarda en estas variables; la de empresa va aparte)
+  function findOneDriveFolder() {
+    try {
+      const fs = window.require('fs');
+      const env = (typeof process !== 'undefined' && process.env) || {};
+      const candidates = [env.OneDriveConsumer, env.OneDrive, env.OneDriveCommercial].filter(Boolean);
+      return candidates.find(c => { try { return fs.existsSync(c); } catch (e) { return false; } }) || null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // Servicio que sincroniza una carpeta: 'drive', 'onedrive' o null (otra carpeta)
+  function getTeamCloudService(folder) {
+    if (!folder) return null;
+    const path = window.require('path');
+    const norm = (p) => path.resolve(p).toLowerCase().replace(/[\\/]+$/, '') + path.sep;
+    const f = norm(folder);
+    const drive = findGoogleDriveFolder();
+    if (drive && f.startsWith(norm(drive))) return 'drive';
+    const env = (typeof process !== 'undefined' && process.env) || {};
+    const oneDrives = [env.OneDriveConsumer, env.OneDrive, env.OneDriveCommercial].filter(Boolean);
+    if (oneDrives.some(o => f.startsWith(norm(o))) || /[\\/]onedrive( - [^\\/]+)?[\\/]/i.test(f)) return 'onedrive';
+    if (/[\\/](mi unidad|my drive)[\\/]/i.test(f)) return 'drive';
+    return null;
+  }
+
+  // Nombre del servicio para los mensajes (si no se sabe, los dos)
+  function teamCloudName(folder) {
+    const s = getTeamCloudService(folder);
+    return s === 'drive' ? 'Google Drive' : s === 'onedrive' ? 'OneDrive' : 'Google Drive u OneDrive';
   }
 
   function safeFolderName(name) {
@@ -8058,9 +8091,10 @@ document.addEventListener('DOMContentLoaded', () => {
     const label = pill.querySelector('.team-sync-label');
     if (label) label.textContent = st === 'offline' ? 'Equipo · sin carpeta' : st === 'syncing' ? 'Equipo · sincronizando…' : 'Equipo';
     const others = [...teamSync.members.values()].map(m => m.name).filter(Boolean);
+    const cloud = teamCloudName(teamSync.team.folder);
     pill.title = st === 'offline'
-      ? `No se encuentra la carpeta del equipo (${teamSync.team.folder}). ¿Está abierto Google Drive?`
-      : `Tablero de equipo${others.length ? ' con ' + others.join(', ') : ''}. Se sincroniza por la carpeta de Google Drive. Clic para ver más.`;
+      ? `No se encuentra la carpeta del equipo (${teamSync.team.folder}). ¿Está abierto ${cloud}?`
+      : `Tablero de equipo${others.length ? ' con ' + others.join(', ') : ''}. Se sincroniza por la carpeta de ${cloud}. Clic para ver más.`;
   }
 
   async function openTeamInfoModal() {
@@ -8071,12 +8105,14 @@ document.addEventListener('DOMContentLoaded', () => {
     const members = [...sync.members.values()].sort((a, b) => b.writtenAt - a.writtenAt);
     const rows = [`<div class="version-row"><div class="version-row-main"><div class="version-row-when">${escapeHtmlText(me.name || defaultTeamMemberName() || 'Tú')} <span class="version-row-ago">· tú</span></div><div class="version-row-meta">${sync.lastWriteAt ? 'Último cambio enviado ' + escapeHtmlText(formatLastOpened(sync.lastWriteAt)) : 'Sin cambios enviados todavía'}</div></div></div>`]
       .concat(members.map(m => `<div class="version-row"><div class="version-row-main"><div class="version-row-when">${escapeHtmlText(m.name)}</div><div class="version-row-meta">Último cambio ${escapeHtmlText(formatLastOpened(m.writtenAt))}</div></div></div>`));
+    const cloud = teamCloudName(sync.team.folder);
+    const cloudApp = cloud === 'Google Drive' ? 'Google Drive para escritorio' : cloud;
     const choice = await openChoiceModal({
       title: `Equipo · ${meta.title || ''}`,
-      messageHtml: `Este tablero se sincroniza por la carpeta <strong class="team-path">${escapeHtmlText(sync.team.folder)}</strong>. Los cambios llegan en unos segundos, cuando Google Drive los sube y los baja.
-        ${sync.status === 'offline' ? '<br><br><strong>Ahora no se encuentra la carpeta.</strong> Comprueba que Google Drive para escritorio esté abierto.' : ''}
+      messageHtml: `Este tablero se sincroniza por la carpeta <strong class="team-path">${escapeHtmlText(sync.team.folder)}</strong>. Los cambios llegan en unos segundos, cuando ${cloud} los sube y los baja.
+        ${sync.status === 'offline' ? `<br><br><strong>Ahora no se encuentra la carpeta.</strong> Comprueba que ${cloudApp} esté abierto.` : ''}
         <div class="version-history-list team-members-list">${rows.join('')}</div>
-        ${members.length ? '' : '<br>Todavía no se ha unido nadie. Comparte la carpeta en Google Drive y tu compañero, en Brain Board: <strong>Nuevo tablero → Unirme a un tablero de equipo</strong>.'}`,
+        ${members.length ? '' : `<br>Todavía no se ha unido nadie. Comparte la carpeta en ${cloud} y tu compañero, en Brain Board: <strong>Nuevo tablero → Unirme a un tablero de equipo</strong>.`}`,
       choices: [
         { label: 'Abrir carpeta', value: 'open' },
         { label: 'Sincronizar ahora', value: 'sync' },
@@ -8130,8 +8166,8 @@ document.addEventListener('DOMContentLoaded', () => {
   async function createTeamBoard(name, memberName) {
     const fs = window.require('fs');
     const path = window.require('path');
-    const drive = findGoogleDriveFolder();
-    const parent = await pickFolder('Elige dónde crear la carpeta del tablero (dentro de Google Drive)', drive);
+    const cloudRoot = findGoogleDriveFolder() || findOneDriveFolder();
+    const parent = await pickFolder('Elige dónde crear la carpeta del tablero (dentro de Google Drive o de OneDrive)', cloudRoot);
     if (!parent) return null;
     const folder = path.join(parent, `${safeFolderName(name)} (Brain Board)`);
     if (fs.existsSync(path.join(folder, TEAM_FILE))) {
@@ -8159,13 +8195,26 @@ document.addEventListener('DOMContentLoaded', () => {
     teamSyncActivate(newBoard.id);
     renderTabs();
     renderDrawerBoards();
+    // Pasos para compartirla según dónde esté: Google Drive, OneDrive u otra carpeta
+    const service = getTeamCloudService(folder);
+    const folderName = `<strong>«${escapeHtmlText(path.basename(folder))}»</strong>`;
+    const joinStep = '3. En su Brain Board: <strong>Nuevo tablero → Unirme a un tablero de equipo</strong> y elige esa carpeta.';
+    const steps = service === 'onedrive'
+      ? `1. En OneDrive, haz clic derecho en la carpeta ${folderName} → <strong>Compartir</strong> con tu compañero (permiso <strong>Puede editar</strong>).<br>
+        2. Él, en onedrive.live.com → <strong>Compartido</strong>, abre la carpeta y pulsa <strong>Agregar acceso directo a Mis archivos</strong>.<br>
+        ${joinStep}`
+      : service === 'drive'
+        ? `1. En Google Drive, comparte la carpeta ${folderName} con tu compañero (permiso de <strong>Editor</strong>).<br>
+        2. Él, en drive.google.com → <strong>Compartido conmigo</strong>, hace clic derecho en la carpeta → <strong>Organizar → Añadir acceso directo</strong> a «Mi unidad».<br>
+        ${joinStep}`
+        : `1. Comparte la carpeta ${folderName} con tu compañero, con permiso para editar.<br>
+        2. Él la añade a sus archivos para que se sincronice en su ordenador.<br>
+        ${joinStep}`;
     const choice = await openChoiceModal({
       title: 'Tablero de equipo creado',
-      messageHtml: `Se guarda también en <strong class="team-path">${escapeHtmlText(folder)}</strong>.${drive && folder.startsWith(drive) ? '' : '<br><br><strong>Ojo:</strong> esa carpeta no parece estar dentro de Google Drive. Para compartirla tiene que estar en «Mi unidad».'}<br><br>
+      messageHtml: `Se guarda también en <strong class="team-path">${escapeHtmlText(folder)}</strong>.${service ? '' : '<br><br><strong>Ojo:</strong> esa carpeta no parece estar dentro de Google Drive ni de OneDrive. Para compartirla tiene que estar en una carpeta que se sincronice (por ejemplo, «Mi unidad» de Google Drive o tu OneDrive).'}<br><br>
         Para editarlo con alguien:<br>
-        1. En Google Drive, comparte la carpeta <strong>«${escapeHtmlText(path.basename(folder))}»</strong> con tu compañero (permiso de <strong>Editor</strong>).<br>
-        2. Él, en drive.google.com → <strong>Compartido conmigo</strong>, hace clic derecho en la carpeta → <strong>Organizar → Añadir acceso directo</strong> a «Mi unidad».<br>
-        3. En su Brain Board: <strong>Nuevo tablero → Unirme a un tablero de equipo</strong> y elige esa carpeta.`,
+        ${steps}`,
       choices: [{ label: 'Abrir carpeta', value: 'open' }, { label: 'Entendido', value: 'ok', primary: true }]
     });
     if (choice === 'open') {
@@ -8175,8 +8224,8 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   async function joinTeamBoard(memberName, folderArg = null) {
-    const drive = findGoogleDriveFolder();
-    const folder = folderArg || await pickFolder('Elige la carpeta del tablero de equipo que te han compartido', drive);
+    const cloudRoot = findGoogleDriveFolder() || findOneDriveFolder();
+    const folder = folderArg || await pickFolder('Elige la carpeta del tablero de equipo que te han compartido', cloudRoot);
     if (!folder) return null;
     const manifest = readTeamManifest(folder);
     if (!manifest) {
@@ -8216,7 +8265,11 @@ document.addEventListener('DOMContentLoaded', () => {
     backdrop.id = 'new-board-modal';
     backdrop.className = 'modal-backdrop choice-modal';
     backdrop.style.display = 'flex';
-    const drive = findGoogleDriveFolder();
+    // Carpetas sincronizadas que hay en este ordenador, para explicar dónde se crea la del equipo
+    const clouds = [['Google Drive', findGoogleDriveFolder()], ['OneDrive', findOneDriveFolder()]].filter(c => c[1]);
+    const cloudHint = clouds.length
+      ? `Elegirás una carpeta dentro de ${clouds.map(([n, p]) => `${n} (<strong>${escapeHtmlText(p)}</strong>)`).join(' o de ')} y la compartirás con tu compañero.`
+      : 'No encuentro <strong>Google Drive para escritorio</strong> ni <strong>OneDrive</strong> en este ordenador. Instala uno de los dos para compartir la carpeta; mientras, puedes elegir cualquier carpeta.';
     backdrop.innerHTML = `
       <div class="modal-dialog new-board-dialog">
         <div class="modal-header">
@@ -8235,13 +8288,13 @@ document.addEventListener('DOMContentLoaded', () => {
             <label class="new-board-option">
               <input type="radio" name="new-board-kind" value="team" />
               <span class="new-board-option-icon">👥</span>
-              <span class="new-board-option-text"><strong>Trabajar en equipo</strong><small>También se guarda en una carpeta de Google Drive para editarlo con otras personas, cada una desde su casa.</small></span>
+              <span class="new-board-option-text"><strong>Trabajar en equipo</strong><small>También se guarda en una carpeta de Google Drive o de OneDrive para editarlo con otras personas, cada una desde su casa.</small></span>
             </label>
           </div>
           <div class="new-board-team-extra" style="display: none;">
             <label class="new-board-label" for="new-board-member">Tu nombre en el equipo</label>
             <input id="new-board-member" class="home-modal-input" type="text" maxlength="40" value="${escapeHtmlText(defaultTeamMemberName())}" />
-            <p class="new-board-hint">${drive ? `Elegirás una carpeta dentro de Google Drive (<strong>${escapeHtmlText(drive)}</strong>) y la compartirás con tu compañero.` : 'No encuentro <strong>Google Drive para escritorio</strong> en este ordenador. Instálalo (es gratis) para compartir la carpeta; mientras, puedes elegir cualquier carpeta.'}</p>
+            <p class="new-board-hint">${cloudHint}</p>
           </div>
           <button class="new-board-join" data-nb="join" type="button">¿Te han compartido un tablero? <strong>Unirme a un tablero de equipo</strong></button>
         </div>
