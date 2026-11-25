@@ -260,6 +260,49 @@ const list = [
       S.frame(-20, -40, 1120, 400);
       document.getElementById('btn-brain-ai-settings')?.click();
     }
+  },
+
+  // Tablero de equipo (portada y documentación). Va la última: convierte «Cortometraje Faro» en tablero de
+  // equipo (icono 👥 en su pestaña) y no debe salir así en las demás capturas.
+  // Simula a una compañera (Lucía) escribiendo su archivo en la carpeta compartida de la unidad virtual.
+  {
+    id: 'equipo',
+    crop: [0, 40, 960, 600],
+    wait: 1000, // el aviso dura 2,4 s; así ya pone «Guardado»
+    setup: async ({ folderPath }) => {
+      const S = window.__shots;
+      const fs = window.require('fs');
+      const path = window.require('path');
+      const meta = S.byTitle('Cortometraje Faro');
+      const folder = path.join(path.parse(folderPath).root, 'Mi unidad', 'Cortometraje Faro (Brain Board)');
+      fs.mkdirSync(path.join(folder, 'miembros'), { recursive: true });
+      fs.mkdirSync(path.join(folder, 'imagenes'), { recursive: true });
+      fs.writeFileSync(path.join(folder, 'equipo.json'), JSON.stringify({ type: 'brainboard_team', formatVersion: 1, id: meta.id, name: meta.title }));
+      localStorage.setItem('brainboard_team_member_v1', JSON.stringify({ id: 'm_alex', name: 'Álex' }));
+      meta.team = { id: meta.id, folder };
+      meta.icon = '👥';
+      const note = (text, t) => ({
+        id: 'note_lucia', type: 'sticky_note', text, x: 30, y: 440, width: 360, height: 150, color: '#d5f692',
+        fontSize: 22, zIndex: 6, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), _t: t
+      });
+      const writeLucia = (text, t) => fs.writeFileSync(path.join(folder, 'miembros', 'm_lucia.json'), JSON.stringify({
+        type: 'brainboard_team_member', formatVersion: 1, teamId: meta.id, memberId: 'm_lucia', name: 'Lucía',
+        writtenAt: Date.now(), items: [note(text, t)], tombstones: {}
+      }));
+      // Estado de partida (lo recoge la primera lectura, sin aviso) y, después, el cambio de Lucía (con aviso)
+      writeLucia('Lucía: plano 4 pendiente', Date.now());
+      await S.openBoard('Houdini'); // pasar por otro tablero: la sincronización empieza de cero
+      await S.openBoard('Cortometraje Faro');
+      S.frame(-20, -40, 1180, 620);
+      await S.wait(1500);
+      writeLucia('Lucía: subido el layout v13 con más niebla', Date.now() + 1000);
+      for (let i = 0; i < 60; i++) {
+        const toast = document.getElementById('dev-toast-notification');
+        if (toast && toast.classList.contains('visible') && /Lucía/.test(toast.innerText)) break;
+        await S.wait(200);
+      }
+      S.frame(-20, -40, 1180, 620);
+    }
   }
 ];
 
