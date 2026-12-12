@@ -78,3 +78,7 @@ Todo elemento en `board.items` debe poseer:
    - **Últimas 24 horas (`24h`)**: Filtra y resume los elementos colocados en las últimas 24 horas (`≤ 24h`).
 4. **🕰️ Revisar apuntes obsoletos**:
    - Analiza los elementos más antiguos (`> 180 días`) según `createdAt` para sugerir actualizaciones o limpieza.
+
+## 4. Apuntes completos de un reel o de un tema
+
+Cuando el usuario pide **apuntes** de un reel, de un vídeo o de un tema («hazme apuntes de…»), no se usa el «Apunte» rápido del punto 3: se entrega un bloque completo con la estructura de `BoardInstructorAI.md` §7 (título, «De qué va», fuentes, «Lo esencial», «Cómo leerlo», secciones numeradas con fichas y cierre), con colores fijos para que se vea igual en claro y en oscuro. Se genera como bloque de portapapeles para pegar con Ctrl+V (`BoardInstructorAI.md` §7.11), sin editar el JSON del tablero.
