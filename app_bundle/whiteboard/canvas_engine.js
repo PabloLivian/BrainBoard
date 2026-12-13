@@ -76,6 +76,9 @@ class CanvasEngine {
     this.onEditingFinish = null;
     this.onFrameHeaderClick = null;
     this.potentialFrameHeaderClick = null;
+    // Marcos compartidos entre tableros: la app dice cuáles lo son ({ count, tooltip } o null) y qué hacer al pulsar el icono
+    this.getSharedFrameInfo = null;
+    this.onSharedBadgeClick = null;
 
     // ID del elemento que se esta editando in-situ (para no duplicar texto)
     this.editingItemId = null;
@@ -752,7 +755,7 @@ class CanvasEngine {
     if (!frame || frame.type !== 'frame') return false;
     const tabHeight = 28;
     const label = this.getFrameLabel(frame);
-    const tabWidth = Math.max(80, (label ? label.length * 9 : 0) + 26);
+    const tabWidth = Math.max(80, (label ? label.length * 9 : 0) + 26) + (this.getSharedInfo(frame) ? CanvasEngine.SHARED_BADGE_W : 0);
     return wx >= frame.x && wx <= frame.x + tabWidth && wy >= frame.y - tabHeight && wy <= frame.y + 4;
   }
 
@@ -1054,6 +1057,7 @@ class CanvasEngine {
 
   // Títulos que trae cada plantilla en la etiqueta del marco: con ellos, la etiqueta enseña la cabecera
   static GENERIC_FRAME_TITLES = new Set(['plantilla', 'recurso + apunte', 'referencias', 'comparativa', 'recursos', '']);
+  static SHARED_BADGE_W = 40; // icono de marco compartido al final de la etiqueta
 
   // =========================================================
   // CONTENEDOR DE RECURSOS (plantilla Recursos, frame.isResourceBoard)
@@ -1065,6 +1069,73 @@ class CanvasEngine {
     most_stars: 'Más estrellas',
     least_stars: 'Menos estrellas'
   };
+
+  // ── Marcos compartidos entre tableros: icono al final de la etiqueta ──
+  getSharedInfo(frame) {
+    if (!frame || frame.type !== 'frame' || !frame.sharedId || typeof this.getSharedFrameInfo !== 'function') return null;
+    try { return this.getSharedFrameInfo(frame) || null; } catch (e) { return null; }
+  }
+
+  // Ancho de la etiqueta sin el icono (el mismo cálculo que drawFrame)
+  getFrameTabTextWidth(frame) {
+    const label = this.getFrameLabel(frame);
+    if (!label) return 0;
+    this.ctx.save();
+    this.ctx.font = '600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+    const w = Math.max(70, this.ctx.measureText(label).width + 24);
+    this.ctx.restore();
+    return w;
+  }
+
+  getSharedBadgeRect(frame) {
+    const base = this.getFrameTabTextWidth(frame);
+    return { x: frame.x + base, y: frame.y - 26, w: CanvasEngine.SHARED_BADGE_W, h: 26 };
+  }
+
+  getSharedBadgeAt(wx, wy) {
+    // Se mira en cada movimiento del ratón: sin marcos compartidos no se ordena nada
+    const frames = this.items.filter(it => it.type === 'frame' && it.sharedId);
+    if (!frames.length) return null;
+    frames.sort((a, b) => (b.zIndex || 0) - (a.zIndex || 0));
+    return frames.find(f => {
+      if (!this.getSharedInfo(f)) return false;
+      const r = this.getSharedBadgeRect(f);
+      return wx >= r.x && wx <= r.x + r.w && wy >= r.y && wy <= r.y + r.h;
+    }) || null;
+  }
+
+  drawSharedBadge(frame, info, tabColor, textColor) {
+    const r = this.getSharedBadgeRect(frame);
+    const ctx = this.ctx;
+    const hovered = this.hoveredSharedBadgeId === frame.id;
+    const accent = this.isDarkMode ? '#93c5fd' : '#bfdbfe';
+    ctx.save();
+    if (hovered) {
+      ctx.fillStyle = this.isDarkMode ? 'rgba(147, 197, 253, 0.16)' : 'rgba(255, 255, 255, 0.16)';
+      ctx.beginPath();
+      this.roundRect(ctx, r.x + 2, r.y + 3, r.w - 5, r.h - 6, 4);
+      ctx.fill();
+    }
+    // Dos rectángulos enlazados: el mismo marco en varios tableros
+    const ix = r.x + 7, iy = r.y + 7;
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 1.5;
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    this.roundRect(ctx, ix, iy, 9, 8, 2);
+    ctx.stroke();
+    ctx.beginPath();
+    this.roundRect(ctx, ix + 5, iy + 4, 9, 8, 2);
+    ctx.fillStyle = tabColor;
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = accent;
+    ctx.font = '700 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(String(info.count || ''), ix + 19, r.y + r.h / 2 + 0.5);
+    ctx.restore();
+  }
 
   // El botón va dentro de la banda del título, a la derecha (sin título, encima del marco a la derecha)
   getResourceSortPillRect(frame) {
@@ -2106,6 +2177,22 @@ class CanvasEngine {
         return;
       }
 
+      // 0. Icono de marco compartido: menú con los tableros donde está
+      const sharedFrame = this.getSharedBadgeAt(world.x, world.y);
+      if (sharedFrame) {
+        this.selectedItemIds.clear();
+        this.selectedItemIds.add(sharedFrame.id);
+        if (this.onSelectionChange) this.onSelectionChange([sharedFrame.id]);
+        this.render();
+        if (this.onSharedBadgeClick) {
+          const r = this.getSharedBadgeRect(sharedFrame);
+          const s = this.worldToScreen(r.x, r.y + r.h);
+          const rect = this.canvas.getBoundingClientRect();
+          this.onSharedBadgeClick(sharedFrame, rect.left + s.x, rect.top + s.y);
+        }
+        return;
+      }
+
       // 0. Botón «Ordenar» de un contenedor de recursos: abre el menú de orden
       const sortFrame = this.getResourceSortPillAt(world.x, world.y);
       if (sortFrame) {
@@ -2219,6 +2306,7 @@ class CanvasEngine {
             if (itemsToDuplicateIds.has(it.id)) {
               const copy = JSON.parse(JSON.stringify(it));
               copy.id = it.type + '_' + Date.now() + '_' + Math.random().toString(36).substr(2, 6);
+              delete copy.sharedId; delete copy.sharedRev; // la copia de un marco compartido es un marco normal
               copy.createdAt = nowIso;
               copy.updatedAt = nowIso;
               if (typeof it.zIndex === 'number') copy.zIndex = it.zIndex + 1;
@@ -3092,8 +3180,14 @@ class CanvasEngine {
         this.render();
       }
 
-      const sortPillFrame = this.getResourceSortPillAt(world.x, world.y);
-      if ((sortPillFrame?.id || null) !== (this.hoveredSortPillId || null)) {
+      const sharedBadgeFrame = this.getSharedBadgeAt(world.x, world.y);
+      if ((sharedBadgeFrame?.id || null) !== (this.hoveredSharedBadgeId || null)) {
+        this.hoveredSharedBadgeId = sharedBadgeFrame?.id || null;
+        this.canvas.title = sharedBadgeFrame ? (this.getSharedInfo(sharedBadgeFrame)?.tooltip || '') : '';
+        this.render();
+      }
+      const sortPillFrame = sharedBadgeFrame || this.getResourceSortPillAt(world.x, world.y);
+      if (!sharedBadgeFrame && (sortPillFrame?.id || null) !== (this.hoveredSortPillId || null)) {
         this.hoveredSortPillId = sortPillFrame?.id || null;
         this.render();
       }
@@ -5058,11 +5152,12 @@ class CanvasEngine {
     // Etiqueta del marco arriba si tiene título o ligero contorno sutil si está vacía
     const tabHeight = 26;
     const label = this.getFrameLabel(it);
-    if (label) {
+    const sharedInfo = this.getSharedInfo(it);
+    if (label || sharedInfo) {
       const titleFont = '600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
       this.ctx.font = titleFont;
-      const textWidth = this.ctx.measureText(label).width;
-      const tabWidth = Math.max(70, textWidth + 24);
+      const tabWidth = this.getFrameTabTextWidth(it) + (sharedInfo ? CanvasEngine.SHARED_BADGE_W : 0);
+      this.ctx.font = titleFont;
 
       this.ctx.fillStyle = tabColor;
       this.ctx.beginPath();
@@ -5078,7 +5173,8 @@ class CanvasEngine {
       this.ctx.fillStyle = tabTextColor;
       this.ctx.textAlign = 'left';
       this.ctx.textBaseline = 'middle';
-      this.ctx.fillText(label, it.x + 12, it.y - tabHeight / 2);
+      if (label) this.ctx.fillText(label, it.x + 12, it.y - tabHeight / 2);
+      if (sharedInfo) this.drawSharedBadge(it, sharedInfo, tabColor, tabTextColor);
     } else {
       // Si en la etiqueta no hay nada, habrá un ligero contorno casi inapreciable
       const tabWidth = 80;
@@ -5751,6 +5847,7 @@ class CanvasEngine {
       if (this.selectedItemIds.has(it.id)) {
         const copy = JSON.parse(JSON.stringify(it));
         copy.id = it.type + '_' + Date.now() + Math.random().toString(36).substr(2, 4);
+        delete copy.sharedId; delete copy.sharedRev; // la copia de un marco compartido es un marco normal
         copy.createdAt = nowIso;
         copy.updatedAt = nowIso;
         copy.x += 30;

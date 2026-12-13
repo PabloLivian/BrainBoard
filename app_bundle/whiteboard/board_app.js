@@ -1011,6 +1011,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     syncImageLinkButtons();
+    syncShareFrameButton();
     hideOrphanPropertiesDividers();
     updatePropertiesBarPosition();
   }
@@ -2380,7 +2381,8 @@ document.addEventListener('DOMContentLoaded', () => {
     dataToExport.icon = b?.icon || dataToExport.icon || '📋';
     dataToExport.category = b?.category || dataToExport.category || 'General';
 
-    const items = dataToExport.items;
+    // Un tablero exportado es independiente: sus marcos compartidos van como marcos normales
+    const items = dataToExport.items = stripSharedTags(dataToExport.items);
     const mediaSet = new Set();
 
     items.forEach(it => {
@@ -2843,6 +2845,7 @@ document.addEventListener('DOMContentLoaded', () => {
             saveWorkspaceBoards();
           }
 
+          if (Array.isArray(boardData.items)) boardData.items = stripSharedTags(boardData.items);
           showImportedBoardOnCanvas(boardId, boardData);
           await idbSaveBoard(boardId, boardData);
           writeLocalBoardCopy(boardId, boardData);
@@ -2932,6 +2935,7 @@ document.addEventListener('DOMContentLoaded', () => {
       jsonData.name = boardName;
 
       saveBoardToDisk(boardId, jsonData);
+      if (Array.isArray(jsonData.items)) jsonData.items = stripSharedTags(jsonData.items);
       showImportedBoardOnCanvas(boardId, jsonData);
       await idbSaveBoard(boardId, jsonData);
       writeLocalBoardCopy(boardId, jsonData);
@@ -3517,10 +3521,13 @@ document.addEventListener('DOMContentLoaded', () => {
     const exclude = new Set(excludeItemIds.map(String));
     const allBoards = await loadAllBoardsForBrainIndex();
     const found = [];
+    const seenIds = new Set(); // la misma tarjeta en un marco compartido está en varios tableros: cuenta una vez
     allBoards.forEach(b => {
       b.items.forEach(it => {
         if (!it || exclude.has(String(it.id)) || typeof it.url !== 'string' || !it.url) return;
         if (normalizeUrlForCompare(it.url) === target) {
+          if (seenIds.has(String(it.id))) return;
+          seenIds.add(String(it.id));
           found.push({ boardId: b.id, boardTitle: b.title, itemId: it.id, createdMs: engine.getItemCreatedAtMs(it) || 0 });
         }
       });
@@ -3938,6 +3945,7 @@ document.addEventListener('DOMContentLoaded', () => {
     p.items.forEach(it => {
       const clone = JSON.parse(JSON.stringify(it));
       if (clone.imgElement) delete clone.imgElement;
+      delete clone.sharedId; delete clone.sharedRev; // lo pegado es una copia normal, no el marco compartido
       const newId = (it.type || 'item') + '_' + Date.now() + '_' + Math.random().toString(36).substr(2, 6);
       idMap.set(it.id, newId);
       clone.id = newId;
@@ -5315,6 +5323,680 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+
+  // =========================================================
+  // MARCOS COMPARTIDOS ENTRE TABLEROS
+  // =========================================================
+  // Un marco con su contenido que vive en varios tableros a la vez. Cada tablero guarda su copia completa (con
+  // los mismos ids), así la búsqueda, las copias, los exportes, el Cerebro y el historial lo ven como un marco
+  // normal. El registro 'shared_<sid>' de IndexedDB guarda la última versión del contenido (coordenadas relativas
+  // a la esquina del marco), su número de revisión y en qué tableros está. Al guardar un tablero, si su contenido
+  // compartido ha cambiado, sube la revisión y poco después se reescribe en los demás tableros (el abierto, en
+  // vivo y con paso de deshacer). La posición del marco y su capa son de cada tablero; el resto (tamaño, título,
+  // colores y contenido) es común.
+  const SHARED_KEY_PREFIX = 'shared_';
+  const SHARED_PROPAGATE_DELAY_MS = 1500;
+  // Campos del marco que son de cada tablero
+  const SHARED_FRAME_LOCAL_KEYS = new Set(['id', 'type', 'x', 'y', 'zIndex', 'parentId', 'linkGroup', 'attachedTo', 'sharedId', 'sharedRev', 'imgElement', 'imgFailed', 'updatedAt']);
+  const SHARED_ITEM_SKIP_KEYS = new Set(['imgElement', 'imgFailed']);
+  const sharedMasters = new Map(); // sid -> registro
+  let sharedMastersLoading = null;
+  const sharedPropagateTimers = new Map();
+  let sharedPropagationChain = Promise.resolve();
+  let sharedWriteChain = Promise.resolve();
+  // Revisión que tiene el tablero abierto de cada compartido (no va en los elementos: deshacer la cambiaría)
+  const sharedOpenSeenRev = new Map();
+
+  function ensureSharedMastersLoaded() {
+    if (sharedMastersLoading) return sharedMastersLoading;
+    sharedMastersLoading = (async () => {
+      try {
+        const db = await openDatabase();
+        const records = await new Promise((resolve) => {
+          const req = db.transaction(IDB_STORE, 'readonly').objectStore(IDB_STORE)
+            .getAll(IDBKeyRange.bound(SHARED_KEY_PREFIX, SHARED_KEY_PREFIX + '￿'));
+          req.onsuccess = () => resolve(req.result || []);
+          req.onerror = () => resolve([]);
+        });
+        records.forEach(r => { if (r && r.sid && Array.isArray(r.items) && Array.isArray(r.boards)) sharedMasters.set(r.sid, r); });
+      } catch (e) {
+        console.warn('No se pudieron leer los marcos compartidos:', e);
+      }
+    })();
+    return sharedMastersLoading;
+  }
+
+  // Escrituras del registro en orden (la última gana). Sin tableros, el registro se borra.
+  function persistSharedMaster(sid) {
+    const master = sharedMasters.get(sid);
+    const snapshot = master && master.boards.length ? JSON.parse(JSON.stringify(master)) : null;
+    if (master && !master.boards.length) sharedMasters.delete(sid);
+    sharedWriteChain = sharedWriteChain.then(async () => {
+      try {
+        const db = await openDatabase();
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        const store = tx.objectStore(IDB_STORE);
+        if (snapshot) store.put(snapshot);
+        else store.delete(SHARED_KEY_PREFIX + sid);
+        await new Promise((resolve) => { tx.oncomplete = resolve; tx.onerror = resolve; tx.onabort = resolve; });
+      } catch (e) {
+        console.warn('No se pudo guardar el marco compartido:', e);
+      }
+    });
+    return sharedWriteChain;
+  }
+
+  function stableStringify(value) {
+    if (value === null || typeof value !== 'object') return JSON.stringify(value);
+    if (Array.isArray(value)) return '[' + value.map(v => (v === undefined ? 'null' : stableStringify(v))).join(',') + ']';
+    return '{' + Object.keys(value).filter(k => value[k] !== undefined).sort().map(k => JSON.stringify(k) + ':' + stableStringify(value[k])).join(',') + '}';
+  }
+
+  const roundShared = (v) => Math.round(v * 1000) / 1000;
+
+  // Copia de un elemento desplazada (dx, dy). Con round, las coordenadas quedan redondeadas (las relativas al
+  // marco): así el mismo contenido da exactamente lo mismo en todos los tableros.
+  function sharedShiftedCopy(it, dx, dy, round = false) {
+    const c = JSON.parse(JSON.stringify(it, (k, v) => (SHARED_ITEM_SKIP_KEYS.has(k) ? undefined : v)));
+    const mv = (o, key, d) => { if (o && Number.isFinite(o[key])) o[key] = round ? roundShared(o[key] + d) : o[key] + d; };
+    if (c.type === 'connector') {
+      mv(c.start, 'x', dx); mv(c.start, 'y', dy);
+      mv(c.end, 'x', dx); mv(c.end, 'y', dy);
+      (c.controlPoints || []).forEach(p => { mv(p, 'x', dx); mv(p, 'y', dy); });
+    } else if (c.type === 'pen' && Array.isArray(c.points)) {
+      c.points.forEach(p => { mv(p, 'x', dx); mv(p, 'y', dy); });
+    }
+    mv(c, 'x', dx); mv(c, 'y', dy);
+    return c;
+  }
+
+  function shiftItemInPlace(it, dx, dy) {
+    if (it.type === 'connector') {
+      ['start', 'end'].forEach(k => { if (it[k] && Number.isFinite(it[k].x)) { it[k].x += dx; it[k].y += dy; } });
+      (it.controlPoints || []).forEach(p => { if (p) { p.x += dx; p.y += dy; } });
+    } else if (it.type === 'pen' && Array.isArray(it.points)) {
+      it.points.forEach(p => { if (p) { p.x += dx; p.y += dy; } });
+    }
+    if (Number.isFinite(it.x)) it.x += dx;
+    if (Number.isFinite(it.y)) it.y += dy;
+  }
+
+  function isSharedMemberOf(it, frame) {
+    if (!it || it === frame || it.id === frame.id) return false;
+    if (it.type === 'connector') return Boolean(it.start && it.end) && engine.isItemInsideFrame(it, frame);
+    if (typeof it.x !== 'number' || typeof it.y !== 'number') return false;
+    return it.parentId === frame.id || engine.isItemInsideFrame(it, frame);
+  }
+
+  // Lo que va dentro de un marco compartido: lo mismo que se lleva al arrastrarlo. Un marco compartido distinto
+  // que esté dentro (y su contenido) no cuenta: es de su propio compartido.
+  function getSharedFrameMembers(items, frame) {
+    const members = items.filter(it => isSharedMemberOf(it, frame));
+    const inner = members.filter(m => m.type === 'frame' && m.sharedId && m.sharedId !== frame.sharedId && sharedMasters.has(m.sharedId));
+    if (!inner.length) return members;
+    return members.filter(m => !inner.includes(m) && !inner.some(f => isSharedMemberOf(m, f)));
+  }
+
+  function buildSharedSnapshot(items, frame) {
+    const members = getSharedFrameMembers(items, frame);
+    const ordered = members.slice().sort((a, b) => ((a.zIndex || 0) - (b.zIndex || 0)) || (String(a.id) < String(b.id) ? -1 : 1));
+    const rank = new Map(ordered.map((m, i) => [m.id, i]));
+    const rel = members.map(m => {
+      const c = sharedShiftedCopy(m, -frame.x, -frame.y, true);
+      delete c.zIndex;
+      c._r = rank.get(m.id);
+      return c;
+    }).sort((a, b) => (String(a.id) < String(b.id) ? -1 : 1));
+    const frameProps = {};
+    Object.keys(frame).forEach(k => { if (!SHARED_FRAME_LOCAL_KEYS.has(k) && frame[k] !== undefined) frameProps[k] = frame[k]; });
+    const frameCopy = JSON.parse(JSON.stringify(frameProps));
+    return { frame: frameCopy, items: rel, hash: hashText(stableStringify({ f: frameCopy, i: rel })) };
+  }
+
+  // Pone en un tablero la versión del registro: quita el contenido que tenía el marco y pone el del registro en
+  // la posición del marco de este tablero, con sus capas por encima del marco. Devuelve la nueva lista.
+  function applySharedMaster(items, frame, master) {
+    const oldMembers = getSharedFrameMembers(items, frame);
+    const oldIds = new Set(oldMembers.map(m => m.id));
+    const oldById = new Map(oldMembers.map(m => [m.id, m]));
+    Object.keys(frame).forEach(k => { if (!SHARED_FRAME_LOCAL_KEYS.has(k) && !(k in master.frame)) delete frame[k]; });
+    Object.assign(frame, JSON.parse(JSON.stringify(master.frame)));
+    frame.sharedRev = master.rev;
+
+    const newIds = new Set(master.items.map(m => m.id));
+    // Si algo del registro estaba suelto en este tablero (sacado del marco aquí), gana el registro: nunca dos con el mismo id
+    const rest = items.filter(it => !oldIds.has(it.id) && (it === frame || !newIds.has(it.id)));
+    // Capas: el contenido nuevo reutiliza, en el mismo orden, las capas que ocupaba el anterior; lo que sobra va encima de todo
+    const oldZ = oldMembers.map(m => m.zIndex).filter(z => typeof z === 'number').sort((a, b) => a - b);
+    let topZ = typeof frame.zIndex === 'number' ? frame.zIndex : 0;
+    rest.forEach(it => { if (typeof it.zIndex === 'number' && it.zIndex > topZ) topZ = it.zIndex; });
+    oldZ.forEach(z => { if (z > topZ) topZ = z; });
+    const sorted = master.items.slice().sort((a, b) => a._r - b._r);
+    const newMembers = sorted.map((m, i) => {
+      const c = sharedShiftedCopy(m, frame.x, frame.y);
+      delete c._r;
+      c.zIndex = i < oldZ.length ? oldZ[i] : ++topZ;
+      const old = oldById.get(m.id);
+      if (old && old.imgElement && old.src === c.src && typeof old.imgElement.getAttribute === 'function') c.imgElement = old.imgElement;
+      return c;
+    });
+    // Lo suelto de este tablero que el marco tapa ahora (porque ha crecido) se aparta hacia abajo: no entra en el compartido
+    const bottom = frame.y + (frame.height || 0);
+    rest.forEach(it => {
+      if (it === frame || it.type === 'connector') return;
+      if (typeof it.x !== 'number' || typeof it.y !== 'number' || !engine.isItemInsideFrame(it, frame)) return;
+      shiftItemInPlace(it, 0, bottom + 40 - it.y);
+    });
+    return rest.concat(newMembers);
+  }
+
+  // Antes de guardar un tablero: sube al registro lo que haya cambiado en sus marcos compartidos (y apunta en
+  // qué tableros están). Un tablero que vuelve a tener un compartido viejo (deshacer después de borrarlo) se pone
+  // al día en vez de pisar lo nuevo. Devuelve { items, pulled }.
+  function sharedSyncBeforeSave(boardId, items) {
+    if (!sharedMasters.size || !Array.isArray(items) || !boardId) return { items, pulled: false };
+    const present = new Set();
+    let pulled = false;
+    const dirty = new Set();
+    const frames = items.filter(it => it && it.type === 'frame' && it.sharedId);
+    for (const frame of frames) {
+      const master = sharedMasters.get(frame.sharedId);
+      if (!master) continue; // compartido en otro ordenador (tablero de equipo) o sin registro: un marco normal
+      const sid = master.sid;
+      if (present.has(sid)) { delete frame.sharedId; delete frame.sharedRev; continue; } // dos copias en un tablero: la segunda, normal
+      present.add(sid);
+      const listed = master.boards.includes(boardId);
+      if (!listed) { master.boards.push(boardId); dirty.add(sid); }
+      if (!listed && (frame.sharedRev || 0) < master.rev) {
+        items = applySharedMaster(items, frame, master);
+        pulled = true;
+      } else {
+        const snap = buildSharedSnapshot(items, frame);
+        if (snap.hash !== master.hash) {
+          master.rev += 1;
+          master.hash = snap.hash;
+          master.frame = snap.frame;
+          master.items = snap.items;
+          master.updatedAt = Date.now();
+          master.lastBoardId = boardId;
+          dirty.add(sid);
+          scheduleSharedPropagation(sid, boardId);
+        }
+        frame.sharedRev = master.rev;
+      }
+      if (boardId === currentActiveBoardId) sharedOpenSeenRev.set(sid, master.rev);
+    }
+    // Tableros que ya no lo tienen (lo han borrado o han dejado de compartirlo)
+    sharedMasters.forEach(master => {
+      if (master.boards.includes(boardId) && !present.has(master.sid)) {
+        master.boards = master.boards.filter(b => b !== boardId);
+        dirty.add(master.sid);
+      }
+    });
+    dirty.forEach(sid => persistSharedMaster(sid));
+    return { items, pulled };
+  }
+
+  function scheduleSharedPropagation(sid, sourceBoardId) {
+    clearTimeout(sharedPropagateTimers.get(sid)?.timer);
+    const timer = setTimeout(() => {
+      sharedPropagateTimers.delete(sid);
+      runSharedPropagation(sid, sourceBoardId);
+    }, SHARED_PROPAGATE_DELAY_MS);
+    sharedPropagateTimers.set(sid, { timer, sourceBoardId });
+  }
+
+  function runSharedPropagation(sid, sourceBoardId) {
+    sharedPropagationChain = sharedPropagationChain
+      .then(() => propagateSharedFrame(sid, sourceBoardId))
+      .catch(e => console.warn('Marco compartido: no se pudo poner al día otro tablero:', e));
+    return sharedPropagationChain;
+  }
+
+  // Lo pendiente, ya (al cerrar la app)
+  async function flushSharedPropagation() {
+    [...sharedPropagateTimers.entries()].forEach(([sid, p]) => {
+      clearTimeout(p.timer);
+      sharedPropagateTimers.delete(sid);
+      runSharedPropagation(sid, p.sourceBoardId);
+    });
+    await sharedPropagationChain;
+    await sharedWriteChain;
+  }
+  window.flushSharedPropagation = flushSharedPropagation;
+
+  async function loadStoredBoardRecord(boardId) {
+    let saved = await idbLoadBoard(boardId);
+    if (!saved) {
+      try {
+        const ls = localStorage.getItem(`brainboard_board_${boardId}`);
+        if (ls) saved = JSON.parse(ls);
+      } catch (e) { }
+    }
+    return saved;
+  }
+
+  async function propagateSharedFrame(sid, sourceBoardId) {
+    const master = sharedMasters.get(sid);
+    if (!master) return;
+    for (const boardId of master.boards.slice()) {
+      if (boardId === sourceBoardId) continue; // el que lo ha cambiado ya lo tiene (y puede estar deshaciendo)
+      if (!workspaceBoards.some(b => b.id === boardId)) continue; // en la papelera: se pone al día al abrirlo
+      if (boardId === currentActiveBoardId) { applySharedLive(sid); continue; }
+      const saved = await loadStoredBoardRecord(boardId);
+      if (!saved || !Array.isArray(saved.items)) continue;
+      const frame = saved.items.find(it => it && it.type === 'frame' && it.sharedId === sid);
+      if (!frame) {
+        master.boards = master.boards.filter(b => b !== boardId);
+        persistSharedMaster(sid);
+        continue;
+      }
+      if ((frame.sharedRev || 0) >= master.rev) continue;
+      if (boardId === currentActiveBoardId) { applySharedLive(sid); continue; } // se ha abierto mientras se leía
+      // Nada se pierde: el historial del tablero guarda antes su versión (como mucho una cada 10 minutos)
+      await maybeSaveAutoVersion(boardId, saved.items).catch(() => { });
+      if (boardId === currentActiveBoardId) { applySharedLive(sid); continue; }
+      const items = applySharedMaster(saved.items, frame, master);
+      await saveStoredBoardItems(boardId, items);
+    }
+  }
+
+  // El tablero abierto recibe un cambio hecho en otro (p. ej. el Cerebro en un tablero cerrado). Se deshace con Ctrl+Z.
+  function applySharedLive(sid) {
+    const master = sharedMasters.get(sid);
+    if (!master || isLoadingBoard) return;
+    const frame = engine.items.find(it => it && it.type === 'frame' && it.sharedId === sid);
+    if (!frame) return;
+    if ((sharedOpenSeenRev.get(sid) || 0) >= master.rev) return;
+    if (isUserChangingBoard()) { setTimeout(() => applySharedLive(sid), 1000); return; }
+    const snap = buildSharedSnapshot(engine.items, frame);
+    sharedOpenSeenRev.set(sid, master.rev);
+    if (snap.hash === master.hash) { frame.sharedRev = master.rev; return; }
+    engine.saveSnapshot();
+    engine.items = applySharedMaster(engine.items, frame, master);
+    const alive = new Set(engine.items.map(it => it.id));
+    [...engine.selectedItemIds].forEach(id => { if (!alive.has(id)) engine.selectedItemIds.delete(id); });
+    engine.render();
+    updateMinimap();
+    autoSaveBoard();
+    const from = workspaceBoards.find(b => b.id === master.lastBoardId)?.title;
+    showDevToast(`Marco compartido «${engine.getFrameLabel(frame) || 'sin título'}» actualizado${from ? ` desde «${from}»` : ''}`);
+  }
+
+  // Al abrir un tablero: sus marcos compartidos que se quedaron atrás se ponen al día. Devuelve si cambió algo.
+  function sharedRefreshOpenBoard() {
+    sharedOpenSeenRev.clear();
+    if (!sharedMasters.size) return false;
+    let changed = false;
+    engine.items.filter(it => it && it.type === 'frame' && it.sharedId).forEach(frame => {
+      const master = sharedMasters.get(frame.sharedId);
+      if (!master) return;
+      if ((frame.sharedRev || 0) < master.rev) {
+        const snap = buildSharedSnapshot(engine.items, frame);
+        if (snap.hash !== master.hash) engine.items = applySharedMaster(engine.items, frame, master);
+        frame.sharedRev = master.rev;
+        changed = true;
+      }
+      sharedOpenSeenRev.set(master.sid, master.rev);
+    });
+    return changed;
+  }
+
+  // Copias sin enlazar (exportar un tablero, abrir una versión como copia, importar)
+  function stripSharedTags(items) {
+    if (!Array.isArray(items)) return items;
+    return items.map(it => {
+      if (!it || (it.sharedId === undefined && it.sharedRev === undefined)) return it;
+      const { sharedId, sharedRev, ...rest } = it;
+      return rest;
+    });
+  }
+
+  // Tableros (activos) en los que está un compartido, sin el indicado (por defecto, el abierto)
+  function getSharedOtherBoards(sid, exceptBoardId = currentActiveBoardId) {
+    const master = sid ? sharedMasters.get(sid) : null;
+    if (!master) return [];
+    return master.boards
+      .filter(b => b !== exceptBoardId)
+      .map(b => workspaceBoards.find(w => w.id === b))
+      .filter(Boolean);
+  }
+
+  engine.getSharedFrameInfo = (frame) => {
+    const others = getSharedOtherBoards(frame.sharedId);
+    if (!others.length) return null;
+    return {
+      count: others.length + 1,
+      tooltip: `Marco compartido con ${others.map(b => `«${b.title}»`).join(', ')}: lo que cambies dentro se cambia también allí`
+    };
+  };
+
+  function isActiveSharedFrame(frame) {
+    return Boolean(frame && frame.type === 'frame' && frame.sharedId && getSharedOtherBoards(frame.sharedId).length);
+  }
+
+  // ¿Está este marco dentro de un marco compartido, o tiene alguno dentro?
+  function getSharedNestingProblem(frame) {
+    const isOtherShared = (f) => f !== frame && f.type === 'frame' && f.sharedId && f.sharedId !== frame.sharedId && sharedMasters.has(f.sharedId);
+    const outer = engine.items.find(f => isOtherShared(f) && isSharedMemberOf(frame, f));
+    if (outer) return `está dentro de «${engine.getFrameLabel(outer) || 'otro marco'}», que ya es compartido`;
+    const inner = engine.items.find(f => isOtherShared(f) && isSharedMemberOf(f, frame));
+    if (inner) return `tiene dentro «${engine.getFrameLabel(inner) || 'otro marco'}», que ya es compartido`;
+    return null;
+  }
+
+  // Dónde va el marco en el tablero destino: a la derecha de todo, arriba (como computeNextSmartPlacement)
+  function computeSharedFramePlacement(items) {
+    let maxRight = -Infinity, minTop = Infinity;
+    items.forEach(it => {
+      if (!it || it.type === 'connector' || typeof it.x !== 'number' || typeof it.y !== 'number') return;
+      maxRight = Math.max(maxRight, it.x + (it.width || 0));
+      minTop = Math.min(minTop, it.y);
+    });
+    if (!Number.isFinite(maxRight)) return { x: 0, y: 0 };
+    return { x: Math.round(maxRight + 120), y: Math.round(minTop + 30) }; // +30: la etiqueta del marco va encima
+  }
+
+  async function shareFrameToBoards(frameId, targetIds) {
+    await ensureSharedMastersLoaded();
+    const boardId = currentActiveBoardId;
+    const frame = engine.items.find(it => it.id === frameId && it.type === 'frame');
+    if (!frame || !boardId || !targetIds.length) return 0;
+    const problem = getSharedNestingProblem(frame);
+    if (problem) { showDevToast(`No se puede compartir: este marco ${problem}`); return 0; }
+    if (activeEditingItem) closeInlineEditor();
+
+    let master = frame.sharedId ? sharedMasters.get(frame.sharedId) : null;
+    if (!master) {
+      const sid = 'sh' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+      frame.sharedId = sid;
+      const snap = buildSharedSnapshot(engine.items, frame);
+      master = {
+        id: SHARED_KEY_PREFIX + sid, sid, rev: 1, hash: snap.hash, frame: snap.frame, items: snap.items,
+        boards: [boardId], createdAt: Date.now(), updatedAt: Date.now(), lastBoardId: boardId
+      };
+      frame.sharedRev = 1;
+      sharedMasters.set(sid, master);
+      sharedOpenSeenRev.set(sid, 1);
+      persistSharedMaster(sid);
+    }
+    // El tablero abierto, guardado ya (así el registro tiene lo último)
+    await autoSaveBoardImmediately(boardId);
+    const sid = master.sid;
+    const memberIds = new Set([frame.id, ...master.items.map(m => m.id)]);
+    const done = [];
+    for (const targetId of targetIds) {
+      if (targetId === boardId || master.boards.includes(targetId)) continue;
+      const data = await loadSingleBoardForBrain(targetId);
+      const items = Array.isArray(data.items) ? data.items.slice() : [];
+      if (items.some(it => it && memberIds.has(it.id))) {
+        showDevToast(`«${data.title}» ya tiene elementos de este marco: no se ha compartido allí`);
+        continue;
+      }
+      const pos = computeSharedFramePlacement(items);
+      let topZ = 0;
+      items.forEach(it => { if (typeof it?.zIndex === 'number' && it.zIndex > topZ) topZ = it.zIndex; });
+      const newFrame = { id: frame.id, type: 'frame', x: pos.x, y: pos.y, zIndex: topZ + 1, sharedId: sid, sharedRev: 0 };
+      const placed = applySharedMaster(items.concat([newFrame]), newFrame, master);
+      master.boards.push(targetId);
+      await saveStoredBoardItems(targetId, placed);
+      done.push({ id: targetId, title: data.title });
+    }
+    persistSharedMaster(sid);
+    engine.render();
+    if (done.length) {
+      const first = done[0];
+      showActionToast(`Marco compartido con ${done.map(d => `«${d.title}»`).join(', ')}. Lo que cambies dentro se cambia en todos.`, [
+        { label: 'Ver', onClick: () => jumpToBoardAndItemFromAi(first.id, frame.id) }
+      ]);
+    }
+    return done.length;
+  }
+  window.shareFrameToBoards = shareFrameToBoards;
+
+  // «Dejar de compartir en este tablero»: aquí se queda una copia normal (con ids nuevos), los demás no cambian
+  function unshareFrameHere(frameId) {
+    const frame = engine.items.find(it => it.id === frameId && it.type === 'frame');
+    if (!frame || !frame.sharedId) return;
+    engine.saveSnapshot();
+    const members = getSharedFrameMembers(engine.items, frame);
+    const idMap = new Map();
+    const stamp = Date.now().toString(36);
+    [frame, ...members].forEach((it, i) => idMap.set(it.id, `${it.type || 'item'}_${stamp}_${i}_${Math.random().toString(36).slice(2, 6)}`));
+    engine.items.forEach(it => {
+      if (idMap.has(it.id)) it.id = idMap.get(it.id);
+      if (it.parentId && idMap.has(it.parentId)) it.parentId = idMap.get(it.parentId);
+      if (it.type === 'connector') {
+        if (it.start?.item && idMap.has(it.start.item)) it.start.item = idMap.get(it.start.item);
+        if (it.end?.item && idMap.has(it.end.item)) it.end.item = idMap.get(it.end.item);
+      }
+    });
+    delete frame.sharedId;
+    delete frame.sharedRev;
+    engine.selectedItemIds.clear();
+    engine.selectedItemIds.add(frame.id);
+    if (engine.onSelectionChange) engine.onSelectionChange([frame.id]);
+    engine.render();
+    autoSaveBoardImmediately();
+    showActionToast('Este marco ya no está compartido aquí: queda una copia normal. Los demás tableros lo conservan.', [
+      { label: 'Deshacer', onClick: () => { engine.undo(); } }
+    ]);
+  }
+  window.unshareFrameHere = unshareFrameHere;
+
+  // Un tablero borrado para siempre sale de los compartidos
+  function sharedForgetBoard(boardId) {
+    sharedMasters.forEach(master => {
+      if (!master.boards.includes(boardId)) return;
+      master.boards = master.boards.filter(b => b !== boardId);
+      persistSharedMaster(master.sid);
+    });
+  }
+
+  // Al restaurar una copia completa: sus registros; si no los trae (copias antiguas), se rehacen desde los tableros
+  async function sharedRestoreFromBackup(payload) {
+    await ensureSharedMastersLoaded();
+    (Array.isArray(payload.sharedFrames) ? payload.sharedFrames : []).forEach(m => {
+      if (!m || !m.sid || !Array.isArray(m.items) || !Array.isArray(m.boards)) return;
+      sharedMasters.set(m.sid, JSON.parse(JSON.stringify(m)));
+      persistSharedMaster(m.sid);
+    });
+    // Tableros con marcos compartidos sin registro: el registro sale de la copia con la revisión más alta
+    const best = new Map();
+    (payload.boards || []).forEach(({ id, data }) => {
+      (data?.items || []).forEach(it => {
+        if (!it || it.type !== 'frame' || !it.sharedId) return;
+        const cur = best.get(it.sharedId) || { boards: [] };
+        cur.boards.push(id);
+        if (!cur.frame || (it.sharedRev || 0) > (cur.frame.sharedRev || 0)) { cur.frame = it; cur.items = data.items; }
+        best.set(it.sharedId, cur);
+      });
+    });
+    best.forEach((info, sid) => {
+      const known = sharedMasters.get(sid);
+      if (known) {
+        info.boards.forEach(b => { if (!known.boards.includes(b)) known.boards.push(b); });
+        persistSharedMaster(sid);
+        return;
+      }
+      const snap = buildSharedSnapshot(info.items, info.frame);
+      sharedMasters.set(sid, {
+        id: SHARED_KEY_PREFIX + sid, sid, rev: info.frame.sharedRev || 1, hash: snap.hash, frame: snap.frame, items: snap.items,
+        boards: info.boards, createdAt: Date.now(), updatedAt: Date.now(), lastBoardId: info.boards[0]
+      });
+      persistSharedMaster(sid);
+    });
+  }
+
+  // Elementos de un tablero que están en un marco compartido activo (para marcarlos en la búsqueda)
+  function getSharedItemIdsOf(boardId, items) {
+    const ids = new Set();
+    if (!sharedMasters.size || !Array.isArray(items)) return ids;
+    items.forEach(f => {
+      if (!f || f.type !== 'frame' || !f.sharedId || !getSharedOtherBoards(f.sharedId, boardId).length) return;
+      ids.add(f.id);
+      getSharedFrameMembers(items, f).forEach(m => ids.add(m.id));
+    });
+    return ids;
+  }
+
+  // ── Interfaz: botón de la barra de propiedades, modal para elegir tableros y menú del icono ──
+  function getSelectedSingleFrame() {
+    if (engine.selectedItemIds.size !== 1) return null;
+    const it = engine.items.find(i => engine.selectedItemIds.has(i.id));
+    return it && it.type === 'frame' ? it : null;
+  }
+
+  function syncShareFrameButton() {
+    const btn = document.getElementById('btn-prop-share-frame');
+    if (!btn) return;
+    const frame = getSelectedSingleFrame();
+    btn.style.display = frame ? 'inline-flex' : 'none';
+    const shared = Boolean(frame && isActiveSharedFrame(frame));
+    btn.classList.toggle('is-shared', shared);
+    btn.title = shared ? 'Marco compartido: ir a los otros tableros, compartir en más o dejar de compartir aquí' : 'Compartir en otro tablero…';
+  }
+
+  async function openShareFrameModal(frameId) {
+    await ensureSharedMastersLoaded();
+    const frame = engine.items.find(it => it.id === frameId && it.type === 'frame');
+    if (!frame) return;
+    const problem = getSharedNestingProblem(frame);
+    if (problem) { showDevToast(`No se puede compartir: este marco ${problem}`); return; }
+    const master = frame.sharedId ? sharedMasters.get(frame.sharedId) : null;
+    const already = new Set(master ? master.boards : []);
+    const label = engine.getFrameLabel(frame) || 'Marco sin título';
+    const candidates = workspaceBoards.filter(b => b.id !== currentActiveBoardId);
+    document.getElementById('share-frame-modal')?.remove();
+    const backdrop = document.createElement('div');
+    backdrop.id = 'share-frame-modal';
+    backdrop.className = 'modal-backdrop';
+    backdrop.style.display = 'flex';
+    const rows = candidates.map(b => {
+      const isIn = already.has(b.id);
+      return `<label class="claude-export-row share-frame-row${isIn ? ' is-in' : ''}">
+        <input type="checkbox" data-board="${escapeHtmlText(b.id)}" ${isIn ? 'checked disabled' : ''} />
+        <span class="share-frame-row-icon">${escapeHtmlText(b.icon || '📋')}</span>
+        <span class="claude-export-row-label">${escapeHtmlText(b.title || b.id)}</span>
+        <span class="claude-export-row-count">${isIn ? 'Ya está' : escapeHtmlText(b.category || '')}</span>
+      </label>`;
+    }).join('');
+    backdrop.innerHTML = `
+      <div class="modal-dialog version-history-dialog">
+        <div class="modal-header">
+          <div class="modal-title-row"><h3>Compartir en otro tablero</h3></div>
+          <button class="btn-mini-close" data-sf="close" title="Cerrar">✕</button>
+        </div>
+        <div class="modal-body">
+          <p class="modal-desc version-history-intro">El marco <strong>«${escapeHtmlText(label)}»</strong> estará también en los tableros que elijas. Lo que cambies dentro de él en cualquiera de ellos (textos, imágenes, enlaces, lo que metas o quites) se cambia en todos. Su sitio en cada tablero es independiente.</p>
+          <div class="claude-export-toolbar">
+            <input type="text" class="home-modal-input claude-export-filter" placeholder="Buscar tablero…" />
+          </div>
+          <div class="version-history-list claude-export-list">${rows || '<div class="version-history-empty">No tienes otros tableros.</div>'}</div>
+          <p class="new-board-hint">Aparecerá a la derecha de todo lo que tenga cada tablero. Para quitarlo de uno, bórralo allí: los demás lo conservan.</p>
+        </div>
+        <div class="modal-footer">
+          <button class="btn" data-sf="close">Cancelar</button>
+          <button class="btn btn-primary" data-sf="share">Compartir</button>
+        </div>
+      </div>`;
+    document.body.appendChild(backdrop);
+    const close = () => { window.removeEventListener('keydown', onKey, true); backdrop.remove(); };
+    const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
+    window.addEventListener('keydown', onKey, true);
+    const filter = backdrop.querySelector('.claude-export-filter');
+    filter.focus();
+    filter.addEventListener('input', () => {
+      const q = normalizeSearchText(filter.value);
+      backdrop.querySelectorAll('.share-frame-row').forEach(r => {
+        r.style.display = !q || normalizeSearchText(r.textContent).includes(q) ? '' : 'none';
+      });
+    });
+    backdrop.addEventListener('click', async (e) => {
+      if (e.target === backdrop) return close();
+      const btn = e.target.closest('[data-sf]');
+      if (!btn) return;
+      if (btn.getAttribute('data-sf') === 'close') return close();
+      const chosen = [...backdrop.querySelectorAll('.share-frame-row input:checked:not(:disabled)')].map(c => c.getAttribute('data-board'));
+      if (!chosen.length) { showDevToast('Elige al menos un tablero'); return; }
+      btn.disabled = true;
+      btn.textContent = 'Compartiendo…';
+      try {
+        await shareFrameToBoards(frameId, chosen);
+      } catch (err) {
+        console.warn('No se pudo compartir el marco:', err);
+        showDevToast(`No se pudo compartir el marco: ${err.message || err}`);
+      }
+      close();
+      syncShareFrameButton();
+    });
+  }
+  window.openShareFrameModal = openShareFrameModal;
+
+  let sharedFrameMenu = null;
+  function closeSharedFrameMenu() {
+    sharedFrameMenu?.remove();
+    sharedFrameMenu = null;
+  }
+  function openSharedFrameMenu(frame, screenX, screenY) {
+    closeSharedFrameMenu();
+    const others = getSharedOtherBoards(frame.sharedId);
+    const menu = document.createElement('div');
+    menu.className = 'resource-sort-menu shared-frame-menu';
+    menu.innerHTML = '<div class="resource-sort-menu-title">MARCO COMPARTIDO</div>' +
+      others.map(b => `<button type="button" class="resource-sort-option" data-go="${escapeHtmlText(b.id)}">
+        <span class="resource-sort-option-name">Ir a «${escapeHtmlText(b.title)}»</span>
+        <span class="resource-sort-option-desc">Abre ese tablero en este marco</span>
+      </button>`).join('') +
+      `<button type="button" class="resource-sort-option" data-act="share">
+        <span class="resource-sort-option-name">Compartir en otro tablero…</span>
+        <span class="resource-sort-option-desc">Añadirlo a más tableros</span>
+      </button>
+      <button type="button" class="resource-sort-option" data-act="unshare">
+        <span class="resource-sort-option-name">Dejar de compartir en este tablero</span>
+        <span class="resource-sort-option-desc">Aquí queda una copia normal; los demás lo conservan</span>
+      </button>`;
+    document.body.appendChild(menu);
+    const w = menu.offsetWidth;
+    const h = menu.offsetHeight;
+    menu.style.left = `${Math.max(8, Math.min(window.innerWidth - w - 8, screenX))}px`;
+    menu.style.top = `${Math.max(8, Math.min(window.innerHeight - h - 8, screenY + 6))}px`;
+    menu.addEventListener('pointerdown', (e) => e.stopPropagation());
+    menu.addEventListener('click', (e) => {
+      const btn = e.target.closest('.resource-sort-option');
+      if (!btn) return;
+      closeSharedFrameMenu();
+      if (btn.dataset.go) jumpToBoardAndItemFromAi(btn.dataset.go, frame.id);
+      else if (btn.dataset.act === 'share') openShareFrameModal(frame.id);
+      else if (btn.dataset.act === 'unshare') unshareFrameHere(frame.id);
+    });
+    sharedFrameMenu = menu;
+  }
+  window.openSharedFrameMenu = openSharedFrameMenu;
+  engine.onSharedBadgeClick = (frame, screenX, screenY) => {
+    // Después del pointerdown que lo abre (si no, el cierre por clic fuera lo quitaría al momento)
+    setTimeout(() => openSharedFrameMenu(frame, screenX, screenY), 0);
+  };
+  document.addEventListener('pointerdown', () => closeSharedFrameMenu());
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeSharedFrameMenu(); });
+  canvasElement.addEventListener('wheel', () => closeSharedFrameMenu(), { passive: true });
+  document.getElementById('btn-prop-share-frame')?.addEventListener('click', () => {
+    const frame = getSelectedSingleFrame();
+    if (!frame) return;
+    if (isActiveSharedFrame(frame)) {
+      const r = document.getElementById('btn-prop-share-frame').getBoundingClientRect();
+      setTimeout(() => openSharedFrameMenu(frame, r.left, r.bottom), 0);
+    } else {
+      openShareFrameModal(frame.id);
+    }
+  });
+  ensureSharedMastersLoaded();
+  // Para comprobarlo desde fuera (pruebas en la copia aislada por CDP)
+  window.brainSharedFrames = {
+    masters: sharedMasters, flush: flushSharedPropagation, saveStoredBoardItems, loadStoredBoardRecord,
+    deleteBoard, restoreBoardFromTrash, collectFullBackupPayload, applyBackupPayload, buildGlobalSearchIndex, findSavedUrlOccurrences
+  };
+
   let saveTimeout = null;
 
   // ── Historial de versiones por tablero ──
@@ -5594,6 +6276,9 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!targetBoardId) return;
     if (isLoadingBoard) return;
     clearTimeout(saveTimeout);
+    // Marcos compartidos: lo que ha cambiado sube al registro (y un compartido atrasado se pone al día)
+    const sharedResult = sharedSyncBeforeSave(targetBoardId, engine.items);
+    if (sharedResult.pulled) { engine.items = sharedResult.items; engine.render(); updateMinimap(); }
     const cleanItems = engine.getCleanItems ? engine.getCleanItems() : engine.items;
 
     // Protección estricta: nunca sobreescribir DEV / AI con 0 items si el motor está vacío
@@ -5744,6 +6429,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (activeEditingItem) closeInlineEditor();
         clearTimeout(saveTimeout);
         await autoSaveBoardImmediately();
+        await flushSharedPropagation();
         if (typeof teamFlushPendingWrite === 'function') await teamFlushPendingWrite();
       } catch (e) {
         console.warn('Guardado antes de cerrar:', e);
@@ -6109,6 +6795,8 @@ document.addEventListener('DOMContentLoaded', () => {
     } catch(e) {}
     if (isStale()) return;
 
+    await ensureSharedMastersLoaded();
+    if (isStale()) return;
     const hasValidSavedItems = !isOutdatedCache && savedData && Array.isArray(savedData.items) && savedData.items.length > 0;
 
     if (hasValidSavedItems) {
@@ -6122,6 +6810,7 @@ document.addEventListener('DOMContentLoaded', () => {
           delete it.imgElement;
         }
       });
+      if (sharedRefreshOpenBoard()) setTimeout(() => { if (currentActiveBoardId === loadedBoardId) autoSaveBoard(); }, 0);
       engine.clearHistory();
       const activeMeta = workspaceBoards.find(b => b.id === currentActiveBoardId);
       boardTitleInput.value = savedData.name || activeMeta?.title || (currentActiveBoardId === 'dev_ai' ? 'DEV / AI' : 'Tablero');
@@ -6590,6 +7279,8 @@ document.addEventListener('DOMContentLoaded', () => {
     renderDrawerBoards();
 
     // 4. Cargar el estado guardado del tablero objetivo desde IndexedDB
+    sharedOpenSeenRev.clear();
+    await ensureSharedMastersLoaded();
     let saved = await idbLoadBoard(targetBoardId);
     if (isStale()) return;
     if (!saved) {
@@ -6629,6 +7320,8 @@ document.addEventListener('DOMContentLoaded', () => {
           delete it.imgElement;
         }
       });
+      // Marcos compartidos cambiados en otro tablero desde la última vez
+      if (sharedRefreshOpenBoard()) setTimeout(() => { if (currentActiveBoardId === targetBoardId) autoSaveBoard(); }, 0);
       engine.selectedItemIds.clear();
       engine.clearHistory();
       if (boardTitleInput) {
@@ -6932,6 +7625,7 @@ document.addEventListener('DOMContentLoaded', () => {
       localStorage.removeItem(`brainboard_board_${boardId}`);
       localStorage.removeItem(`miro_board_${boardId}`);
       await idbDeleteBoard(boardId);
+      sharedForgetBoard(boardId);
     } catch (e) {}
   }
 
@@ -7016,6 +7710,7 @@ document.addEventListener('DOMContentLoaded', () => {
         } catch (e) { }
       }
     } catch (e) { }
+    await ensureSharedMastersLoaded();
     return {
       type: 'brainboard_full_backup',
       formatVersion: 1,
@@ -7025,6 +7720,7 @@ document.addEventListener('DOMContentLoaded', () => {
       categories: workspaceCategories.slice(),
       trash: boardsTrash.slice(),
       pastedImages,
+      sharedFrames: [...sharedMasters.values()].map(m => JSON.parse(JSON.stringify(m))),
       boards
     };
   }
@@ -7165,6 +7861,7 @@ document.addEventListener('DOMContentLoaded', () => {
       }
     }
 
+    await sharedRestoreFromBackup(payload);
     for (const { id, data } of payload.boards) {
       if (!id || !data) continue;
       const record = { ...data, id, userModified: true };
@@ -7207,6 +7904,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (currentActiveBoardId && restoredIds.has(currentActiveBoardId)) {
       const restored = payload.boards.find(b => b.id === currentActiveBoardId).data;
       engine.items = Array.isArray(restored.items) ? restored.items : [];
+      sharedRefreshOpenBoard();
       engine.selectedItemIds.clear();
       engine.clearHistory();
       engine.currentSeedVersion = Math.max(restored.seedVersion || 0, 3);
@@ -7628,7 +8326,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const now = Date.now();
         workspaceBoards.push({ id: newId, title: newTitle, icon: meta.icon || '📋', category: meta.category || 'General', thumbnail: null, lastOpenedAt: now, lastOpened: formatLastOpened(now), active: false });
         saveWorkspaceBoards();
-        await idbSaveBoard(newId, { id: newId, name: newTitle, category: meta.category || 'General', icon: meta.icon || '📋', updatedAt: new Date().toISOString(), seedVersion: 3, userModified: true, items: version.items });
+        await idbSaveBoard(newId, { id: newId, name: newTitle, category: meta.category || 'General', icon: meta.icon || '📋', updatedAt: new Date().toISOString(), seedVersion: 3, userModified: true, items: stripSharedTags(version.items) });
         close();
         await openBoardTab(newId);
         if (typeof renderDrawerBoards === 'function') renderDrawerBoards();
@@ -8494,6 +9192,8 @@ document.addEventListener('DOMContentLoaded', () => {
       const pretty = header ? String(header.text).split(String.fromCharCode(10)).map(l => l.trim()).filter(Boolean).join(' · ') : s.label;
       const sec = { seccion: pretty, elementos: items };
       if (images) sec.imagenes = images;
+      const sharedWith = s.item.type === 'frame' && s.item.sharedId ? getSharedOtherBoards(s.item.sharedId, boardId).map(b => b.title) : [];
+      if (sharedWith.length) sec.compartidoCon = sharedWith;
       return sec;
     });
     if (config.all) {
@@ -8713,6 +9413,8 @@ document.addEventListener('DOMContentLoaded', () => {
       const key = normalizeUrlForCompare(it.url);
       if (!key) return;
       if (!groups.has(key)) groups.set(key, { key, url: it.url, occ: [] });
+      // La misma tarjeta en un marco compartido está en varios tableros: no es un repetido
+      if (groups.get(key).occ.some(o => o.itemId === it.id)) return;
       groups.get(key).occ.push({ boardId: b.id, boardTitle: b.title, itemId: it.id, title: it.title || '', createdMs: engine.getItemCreatedAtMs(it) || 0 });
     }));
     return [...groups.values()]
@@ -9417,6 +10119,7 @@ document.addEventListener('DOMContentLoaded', () => {
       });
       const framesById = new Map();
       b.items.forEach(it => { if (it && it.type === 'frame') framesById.set(it.id, it); });
+      const sharedIds = getSharedItemIdsOf(b.id, b.items);
       b.items.forEach(it => {
         if (!it || it.type === 'connector' || it.type === 'pen') return;
         const raw = getItemSearchText(it);
@@ -9427,7 +10130,7 @@ document.addEventListener('DOMContentLoaded', () => {
           kind: 'item', boardId: b.id, boardTitle: b.title, boardIcon: meta.icon || '📋',
           itemId: it.id, type: it.type, heading, body, url: it.url || '',
           frameTitle: (it.parentId && framesById.get(it.parentId)?.title) || '',
-          createdMs: engine.getItemCreatedAtMs(it) || 0,
+          createdMs: engine.getItemCreatedAtMs(it) || 0, shared: sharedIds.has(it.id),
           norm: normalizeSearchText(raw), headingNorm: normalizeSearchText(heading)
         });
       });
@@ -9525,6 +10228,7 @@ document.addEventListener('DOMContentLoaded', () => {
           const snippetText = entry.kind === 'board' ? entry.body : (entry.heading ? (entry.body || entry.url) : (entry.body ? entry.url : ''));
           const metaParts = [];
           if (entry.frameTitle) metaParts.push(`🗂️ ${escapeHtmlText(entry.frameTitle)}`);
+          if (entry.shared) metaParts.push('compartido');
           if (entry.createdMs) metaParts.push(engine.formatDateParts(entry.createdMs).formattedDate);
           html += `<button type="button" class="global-search-result" data-gs-idx="${idx}">
             <span class="global-search-result-icon">${icon}</span>
@@ -11635,6 +12339,8 @@ document.addEventListener('DOMContentLoaded', () => {
   // Guardar los elementos de un tablero que NO está abierto en el lienzo, conservando sus metadatos.
   // La seedVersion nunca baja: si bajara, Ejemplo/Espacio se reiniciarían a la plantilla al abrirlos.
   async function saveStoredBoardItems(boardId, items) {
+    await ensureSharedMastersLoaded();
+    items = sharedSyncBeforeSave(boardId, items).items;
     const meta = workspaceBoards.find(b => b.id === boardId) || {};
     let saved = await idbLoadBoard(boardId);
     if (!saved) {
@@ -11662,9 +12368,7 @@ document.addEventListener('DOMContentLoaded', () => {
       items
     };
     await idbSaveBoard(boardId, payload);
-    try {
-      localStorage.setItem(`brainboard_board_${boardId}`, JSON.stringify(payload));
-    } catch (e) {}
+    writeLocalBoardCopy(boardId, payload); // solo tableros pequeños, como el guardado normal
     saveBoardToDisk(boardId, payload);
     return payload;
   }

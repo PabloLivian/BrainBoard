@@ -8462,3 +8462,62 @@ body:not(.dark-theme) #claude-export-modal .modal-footer .btn:not(.btn-primary) 
 body:not(.dark-theme) #claude-export-modal .modal-footer .btn:not(.btn-primary):hover {
   background: #f1f5f9;
 }
+
+/* =========================================================
+   Marcos compartidos entre tableros (2026-12-13)
+   ========================================================= */
+.btn-prop-share-frame.is-shared {
+  color: #2563eb;
+  background: #eff6ff;
+}
+
+.btn-prop-share-frame.is-shared:hover {
+  background: #dbeafe;
+  color: #1d4ed8;
+}
+
+body.dark-theme .btn-prop-share-frame.is-shared {
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.18);
+}
+
+body.dark-theme .btn-prop-share-frame.is-shared:hover {
+  background: rgba(59, 130, 246, 0.28);
+  color: #bfdbfe;
+}
+
+.shared-frame-menu {
+  width: 280px;
+}
+
+.share-frame-row-icon {
+  width: 20px;
+  text-align: center;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.share-frame-row.is-in {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.share-frame-row.is-in .claude-export-row-count {
+  background: #dbeafe;
+  color: #1d4ed8;
+}
+
+body.dark-theme .share-frame-row.is-in .claude-export-row-count {
+  background: rgba(59, 130, 246, 0.2);
+  color: #93c5fd;
+}
+
+body:not(.dark-theme) #share-frame-modal .modal-footer .btn:not(.btn-primary) {
+  border: 1px solid #cbd5e1;
+  background: #ffffff;
+  color: #0f172a;
+}
+
+body:not(.dark-theme) #share-frame-modal .modal-footer .btn:not(.btn-primary):hover {
+  background: #f1f5f9;
+}
