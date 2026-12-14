@@ -13746,6 +13746,18 @@ Responde en español, con formato Markdown claro, directo, estructurado y útil.
   }
 
   // Invocar al proveedor de IA configurado (Claude CLI, Gemini CLI, Gemini 2.5 Flash Gratis, API Keys u Ollama)
+  // Mensaje legible para un fallo del CLI local (sesión caducada, sin permiso, etc.)
+  function describeAiCliError(raw, code, isClaude) {
+    const text = String(raw || '').replace(/\s+/g, ' ').trim();
+    if (!text) return `El CLI finalizó con código ${code}`;
+    if (/failed to authenticate|not logged in|please (run )?.*login|invalid api key|oauth token|auth login/i.test(text)) {
+      return isClaude
+        ? `Claude Code no tiene la sesión iniciada o ha caducado. Abre un terminal y ejecuta «claude auth login». (${text.slice(0, 160)})`
+        : `Gemini CLI no tiene la sesión iniciada. Abre un terminal, ejecuta «gemini» e inicia sesión. (${text.slice(0, 160)})`;
+    }
+    return text.slice(0, 400);
+  }
+
   async function callConfiguredAiProvider(fullPrompt) {
     const provider = brainAiSettings.provider || 'claude_cli';
     const selectedModel = (brainAiSettings.model || '').trim();
@@ -13811,10 +13823,10 @@ Responde en español, con formato Markdown claro, directo, estructurado y útil.
               clearTimeout(timeoutId);
               if (code === 0 && stdout.trim()) {
                 resolve(stdout.trim());
-              } else if (stdout.trim()) {
-                resolve(stdout.trim());
               } else {
-                reject(new Error(stderr.trim() || `El CLI finalizó con código ${code}`));
+                // Con un código de error, lo que sale (también por stdout, como «Failed to authenticate…» de Claude Code)
+                // es un aviso del CLI, no una respuesta: nunca debe acabar como texto en el tablero
+                reject(new Error(describeAiCliError(stdout.trim() || stderr.trim(), code, isClaude)));
               }
             });
 
