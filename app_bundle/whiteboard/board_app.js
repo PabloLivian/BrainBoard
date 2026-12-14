@@ -9990,7 +9990,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function getItemSearchText(it) {
     if (!it) return '';
-    return [it.text, it.title, it.code, it.description, it.url, it.domain, it.author, it.path]
+    return [it.text, it.title, it.code, it.description, it.url, getRepoSearchText(it.url), it.domain, it.author, it.path]
       .filter(v => typeof v === 'string' && v)
       .join(' ');
   }
@@ -9998,6 +9998,56 @@ document.addEventListener('DOMContentLoaded', () => {
   // Todas las palabras de la búsqueda deben aparecer, en cualquier orden
   function matchesSearchTokens(normalizedText, tokens) {
     return tokens.length > 0 && tokens.every(t => normalizedText.includes(t));
+  }
+
+  // Nombre de un repositorio legible como palabras: "HKUDS/CLI-Anything" → "hkuds cli anything",
+  // "cvg/LightGlue" → "cvg light glue lightglue" (así «light glue» o «cli» encuentran el repo)
+  const REPO_HOSTS = /(^|\.)(github\.com|gitlab\.com|bitbucket\.org|huggingface\.co|codeberg\.org|sourceforge\.net)$/i;
+  function getRepoSearchText(url) {
+    if (typeof url !== 'string' || !url) return '';
+    let parsed;
+    try { parsed = new URL(url.trim()); } catch (_) { return ''; }
+    if (!REPO_HOSTS.test(parsed.hostname)) return '';
+    const parts = parsed.pathname.split('/').filter(Boolean).slice(0, 3).map(p => { try { return decodeURIComponent(p); } catch (_) { return p; } });
+    if (parsed.hostname.endsWith('huggingface.co') && ['spaces', 'datasets'].includes(parts[0])) parts.shift();
+    return parts.slice(0, 2).map(p => {
+      const words = p.replace(/\.git$/i, '').replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[-_.]+/g, ' ');
+      return `${words} ${p}`;
+    }).join(' ');
+  }
+
+  // Lo que identifica a un elemento: su título y, en enlaces a repositorios, el nombre del repo (normalizados)
+  function getItemIdentityNorms(it) {
+    return {
+      titleNorm: normalizeSearchText(it && it.title),
+      repoNorm: normalizeSearchText(getRepoSearchText(it && it.url))
+    };
+  }
+
+  // 3 = palabra completa ("cli" en "cli-anything"), 2 = principio de palabra ("cli" en "clip"), 1 = dentro de una palabra, 0 = no está
+  function getTokenMatchStrength(norm, token) {
+    let best = 0;
+    let idx = norm.indexOf(token);
+    while (idx !== -1) {
+      const startsWord = idx === 0 || !/[a-z0-9]/.test(norm[idx - 1]);
+      const endsWord = idx + token.length >= norm.length || !/[a-z0-9]/.test(norm[idx + token.length]);
+      const strength = startsWord ? (endsWord ? 3 : 2) : 1;
+      if (strength > best) best = strength;
+      if (best === 3) break;
+      idx = norm.indexOf(token, idx + 1);
+    }
+    return best;
+  }
+
+  // Relevancia de un resultado: palabras completas antes que trozos, y más si están en el título o en el nombre del repo
+  function getSearchRelevance(norm, identity, tokens) {
+    let score = 0;
+    tokens.forEach(t => {
+      score += getTokenMatchStrength(norm, t) * 10;
+      if (identity?.titleNorm) score += getTokenMatchStrength(identity.titleNorm, t) * 4;
+      if (identity?.repoNorm) score += getTokenMatchStrength(identity.repoNorm, t) * 4;
+    });
+    return score;
   }
 
   function doSearch(query) {
@@ -10010,11 +10060,16 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
 
-    engine.items.forEach(it => {
-      if (matchesSearchTokens(normalizeSearchText(getItemSearchText(it)), tokens)) {
-        searchResults.push(it);
+    // Los más relevantes primero (palabra completa, título, nombre del repo); a igualdad, el orden del tablero
+    const scored = [];
+    engine.items.forEach((it, order) => {
+      const norm = normalizeSearchText(getItemSearchText(it));
+      if (matchesSearchTokens(norm, tokens)) {
+        scored.push({ it, order, score: getSearchRelevance(norm, getItemIdentityNorms(it), tokens) });
       }
     });
+    scored.sort((a, b) => (b.score - a.score) || (a.order - b.order));
+    searchResults = scored.map(s => s.it);
 
     if (searchResults.length > 0) {
       gotoSearchResult(0);
@@ -10131,7 +10186,8 @@ document.addEventListener('DOMContentLoaded', () => {
           itemId: it.id, type: it.type, heading, body, url: it.url || '',
           frameTitle: (it.parentId && framesById.get(it.parentId)?.title) || '',
           createdMs: engine.getItemCreatedAtMs(it) || 0, shared: sharedIds.has(it.id),
-          norm: normalizeSearchText(raw), headingNorm: normalizeSearchText(heading)
+          norm: normalizeSearchText(raw), headingNorm: normalizeSearchText(heading),
+          identity: getItemIdentityNorms(it)
         });
       });
     });
@@ -10195,7 +10251,8 @@ document.addEventListener('DOMContentLoaded', () => {
       entries.forEach(entry => {
         if (!matchesSearchTokens(entry.norm, tokens)) return;
         total++;
-        const score = (entry.kind === 'board' ? 4 : 0) + (entry.type === 'frame' ? 2 : 0) + (matchesSearchTokens(entry.headingNorm, tokens) ? 2 : 0);
+        const score = getSearchRelevance(entry.norm, entry.identity || { titleNorm: entry.headingNorm }, tokens)
+          + (entry.kind === 'board' ? 4 : 0) + (entry.type === 'frame' ? 2 : 0) + (matchesSearchTokens(entry.headingNorm, tokens) ? 2 : 0);
         if (!groups.has(entry.boardId)) groups.set(entry.boardId, { boardTitle: entry.boardTitle, boardIcon: entry.boardIcon, items: [] });
         groups.get(entry.boardId).items.push({ entry, score });
       });
